@@ -79,7 +79,7 @@ echo "Per visitor: ${MAX_VISITOR_DAILY_UPLOAD_MB} MB up, ${MAX_VISITOR_DAILY_DOW
 echo
 
 echo "== S3 bucket =="
-if aws s3api head-bucket --bucket "$BUCKET_NAME" --region "$REGION" 2>/dev/null; then
+if aws s3api head-bucket --bucket "$BUCKET_NAME" --region "$REGION" >/dev/null 2>&1; then
   echo "Bucket already exists, skipping creation."
 else
   if [ "$REGION" = "us-east-1" ]; then
@@ -149,7 +149,7 @@ cat > /tmp/peershare-lifecycle.json <<EOF
 }
 EOF
 aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET_NAME" \
-  --lifecycle-configuration file:///tmp/peershare-lifecycle.json --region "$REGION"
+  --lifecycle-configuration file:///tmp/peershare-lifecycle.json --region "$REGION" >/dev/null
 echo "Files deleted ${LIFECYCLE_DAYS} day(s) after upload."
 # Versioning would keep a paid copy of every deleted file. The rule above also
 # expires old versions, but warn so it can be switched off.
@@ -184,11 +184,12 @@ cat > /tmp/peershare-s3-policy.json <<EOF
   "Statement": [
     {
       "Effect": "Allow",
+      "Sid": "ReadAndWriteShares",
       "Action": ["s3:PutObject", "s3:GetObject"],
       "Resource": "arn:aws:s3:::$BUCKET_NAME/*"
     },
     {
-      "Comment": "Lets a missing object read as 'not found' rather than 'access denied'. The function never lists.",
+      "Sid": "MissingObjectsReadAsNotFound",
       "Effect": "Allow",
       "Action": "s3:ListBucket",
       "Resource": "arn:aws:s3:::$BUCKET_NAME"
