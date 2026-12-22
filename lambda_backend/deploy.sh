@@ -1,16 +1,54 @@
 #!/usr/bin/env bash
 # Provisions the AWS side of peershare: an S3 bucket (private, presigned-URL
 # access only, objects auto-expire after 1 day), an IAM role for Lambda,
-# the Lambda function itself, and a public Function URL in front of it.
+# the Lambda function itself, and an API Gateway HTTP API in front of it.
 #
 # Safe to re-run: each step checks whether its resource already exists
 # before creating it, and the function code is always re-uploaded.
 set -euo pipefail
+export AWS_PAGER=""
 
 REGION="${AWS_REGION:-us-east-1}"
-BUCKET_NAME="${BUCKET_NAME:-peershare-files-$(date +%s)}"
 FUNCTION_NAME="${FUNCTION_NAME:-peershare-backend}"
 ROLE_NAME="${ROLE_NAME:-peershare-lambda-role}"
+API_NAME="${API_NAME:-peershare-api}"
+# Upload limits, passed to the function.
+MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-100}"
+MAX_FILES="${MAX_FILES:-20}"
+SHARE_TTL_HOURS="${SHARE_TTL_HOURS:-24}"
+# Cost caps: totals per UTC day across all users. Kept low on purpose.
+MAX_DAILY_UPLOAD_GB="${MAX_DAILY_UPLOAD_GB:-1}"
+MAX_DAILY_DOWNLOAD_GB="${MAX_DAILY_DOWNLOAD_GB:-2}"
+MAX_DAILY_SHARES="${MAX_DAILY_SHARES:-50}"
+MAX_DAILY_DOWNLOADS="${MAX_DAILY_DOWNLOADS:-200}"
+# API Gateway throttling for all callers together: requests per second, and burst.
+THROTTLE_RATE="${THROTTLE_RATE:-2}"
+THROTTLE_BURST="${THROTTLE_BURST:-5}"
+# Lambda: copies that may run at once, seconds per request, memory, days logs are kept.
+LAMBDA_CONCURRENCY="${LAMBDA_CONCURRENCY:-3}"
+LAMBDA_TIMEOUT="${LAMBDA_TIMEOUT:-5}"
+LAMBDA_MEMORY_MB="${LAMBDA_MEMORY_MB:-128}"
+LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-3}"
+# Optional: email an alert when the month's AWS bill heads past BUDGET_USD.
+BUDGET_EMAIL="${BUDGET_EMAIL:-}"
+BUDGET_USD="${BUDGET_USD:-1}"
+
+if ! [[ "$SHARE_TTL_HOURS" =~ ^[0-9]+$ ]] || [ "$SHARE_TTL_HOURS" -lt 1 ] || [ "$SHARE_TTL_HOURS" -gt 168 ]; then
+  echo "SHARE_TTL_HOURS must be between 1 and 168 (7 days)." >&2
+  exit 1
+fi
+# S3 deletes objects this many days after upload (rounded up to the next
+# midnight UTC), so files always outlive their invite code.
+LIFECYCLE_DAYS=$(( (SHARE_TTL_HOURS + 23) / 24 ))
+
+# Keep using the bucket the function already has, so existing shares keep working.
+if [ -z "${BUCKET_NAME:-}" ]; then
+  BUCKET_NAME=$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --region "$REGION" \
+    --query 'Environment.Variables.BUCKET_NAME' --output text 2>/dev/null || true)
+  if [ -z "$BUCKET_NAME" ] || [ "$BUCKET_NAME" = "None" ]; then
+    BUCKET_NAME="peershare-files-$(date +%s)"
+  fi
+fi
 
 cd "$(dirname "$0")"
 
@@ -18,6 +56,8 @@ echo "Region:      $REGION"
 echo "Bucket:      $BUCKET_NAME"
 echo "Function:    $FUNCTION_NAME"
 echo "IAM role:    $ROLE_NAME"
+echo "Limits:      ${MAX_UPLOAD_MB} MB, ${MAX_FILES} files, ${SHARE_TTL_HOURS} hours"
+echo "Daily caps:  ${MAX_DAILY_UPLOAD_GB} GB up, ${MAX_DAILY_DOWNLOAD_GB} GB down, ${MAX_DAILY_SHARES} shares, ${MAX_DAILY_DOWNLOADS} downloads"
 echo
 
 echo "== S3 bucket =="
@@ -51,24 +91,31 @@ cat > /tmp/peershare-cors.json <<'EOF'
 EOF
 aws s3api put-bucket-cors --bucket "$BUCKET_NAME" --cors-configuration file:///tmp/peershare-cors.json --region "$REGION"
 
-# Lifecycle: every object is deleted 1 day after upload, so storage cost
-# stays near zero and shared links naturally stop working (mirrors the
-# original project's "temporary share" intent).
-cat > /tmp/peershare-lifecycle.json <<'EOF'
+# Lifecycle: objects are deleted LIFECYCLE_DAYS after upload, so storage
+# cost stays near zero. The Lambda itself stops honouring a code after
+# exactly SHARE_TTL_HOURS; this rule only removes the bytes afterwards.
+cat > /tmp/peershare-lifecycle.json <<EOF
 {
   "Rules": [
     {
-      "ID": "expire-after-1-day",
+      "ID": "expire-shares",
       "Filter": { "Prefix": "" },
       "Status": "Enabled",
-      "Expiration": { "Days": 1 }
+      "Expiration": { "Days": $LIFECYCLE_DAYS },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
     }
   ]
 }
 EOF
 aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET_NAME" \
   --lifecycle-configuration file:///tmp/peershare-lifecycle.json --region "$REGION"
-echo "CORS + 1-day expiry lifecycle rule applied."
+echo "CORS + ${LIFECYCLE_DAYS}-day expiry lifecycle rule applied."
+# Versioning would keep a paid copy of every deleted file. The rule above also
+# expires old versions, but warn so it can be switched off.
+if [ "$(aws s3api get-bucket-versioning --bucket "$BUCKET_NAME" --region "$REGION" --query Status --output text)" = "Enabled" ]; then
+  echo "Warning: versioning is on for $BUCKET_NAME. It is not needed; old versions are deleted after a day." >&2
+fi
 echo
 
 echo "== IAM role =="
@@ -110,6 +157,7 @@ echo "Role ARN: $ROLE_ARN"
 echo
 
 echo "== Lambda function =="
+ENVIRONMENT="Variables={BUCKET_NAME=$BUCKET_NAME,MAX_UPLOAD_MB=$MAX_UPLOAD_MB,MAX_FILES=$MAX_FILES,SHARE_TTL_HOURS=$SHARE_TTL_HOURS,MAX_DAILY_UPLOAD_GB=$MAX_DAILY_UPLOAD_GB,MAX_DAILY_DOWNLOAD_GB=$MAX_DAILY_DOWNLOAD_GB,MAX_DAILY_SHARES=$MAX_DAILY_SHARES,MAX_DAILY_DOWNLOADS=$MAX_DAILY_DOWNLOADS}"
 rm -f function.zip
 zip -j function.zip handler.py >/dev/null
 echo "Packaged function.zip"
@@ -119,41 +167,139 @@ if aws lambda get-function --function-name "$FUNCTION_NAME" --region "$REGION" >
     --zip-file fileb://function.zip --region "$REGION" >/dev/null
   aws lambda wait function-updated --function-name "$FUNCTION_NAME" --region "$REGION"
   aws lambda update-function-configuration --function-name "$FUNCTION_NAME" \
-    --environment "Variables={BUCKET_NAME=$BUCKET_NAME}" --region "$REGION" >/dev/null
+    --timeout "$LAMBDA_TIMEOUT" --memory-size "$LAMBDA_MEMORY_MB" \
+    --environment "$ENVIRONMENT" --region "$REGION" >/dev/null
   echo "Updated existing function code + config."
 else
   aws lambda create-function --function-name "$FUNCTION_NAME" \
     --runtime python3.12 --handler handler.lambda_handler \
     --role "$ROLE_ARN" --zip-file fileb://function.zip \
-    --timeout 15 --memory-size 256 \
-    --environment "Variables={BUCKET_NAME=$BUCKET_NAME}" \
+    --timeout "$LAMBDA_TIMEOUT" --memory-size "$LAMBDA_MEMORY_MB" \
+    --environment "$ENVIRONMENT" \
     --region "$REGION" >/dev/null
   echo "Created function $FUNCTION_NAME."
 fi
+aws lambda wait function-updated --function-name "$FUNCTION_NAME" --region "$REGION"
+FUNCTION_ARN=$(aws lambda get-function --function-name "$FUNCTION_NAME" --region "$REGION" \
+  --query 'Configuration.FunctionArn' --output text)
+ACCOUNT_ID=$(echo "$FUNCTION_ARN" | cut -d: -f5)
 
-echo "== Function URL =="
-if ! aws lambda get-function-url-config --function-name "$FUNCTION_NAME" --region "$REGION" >/dev/null 2>&1; then
-  aws lambda create-function-url-config --function-name "$FUNCTION_NAME" \
-    --auth-type NONE \
-    --cors '{"AllowOrigins":["*"],"AllowMethods":["GET","POST"],"AllowHeaders":["content-type"]}' \
-    --region "$REGION" >/dev/null
-  aws lambda add-permission --function-name "$FUNCTION_NAME" \
-    --action lambda:InvokeFunctionUrl --principal "*" \
-    --function-url-auth-type NONE --statement-id FunctionURLAllowPublicAccess \
-    --region "$REGION" >/dev/null
-  echo "Created public Function URL."
+# At most LAMBDA_CONCURRENCY copies run at once, whatever arrives.
+if aws lambda put-function-concurrency --function-name "$FUNCTION_NAME" --region "$REGION" \
+    --reserved-concurrent-executions "$LAMBDA_CONCURRENCY" >/dev/null 2>&1; then
+  echo "Limited to $LAMBDA_CONCURRENCY concurrent runs."
+else
+  # New accounts often have a total of 10, all of which must stay unreserved.
+  echo "Could not reserve concurrency (account limit too low); API throttling still applies." >&2
 fi
 
-FUNCTION_URL=$(aws lambda get-function-url-config --function-name "$FUNCTION_NAME" \
-  --region "$REGION" --query 'FunctionUrl' --output text)
-# Strip the trailing slash so it matches what next.config.js expects.
-FUNCTION_URL="${FUNCTION_URL%/}"
+# Lambda logs are kept forever by default, and stored logs are billed.
+aws logs create-log-group --log-group-name "/aws/lambda/$FUNCTION_NAME" --region "$REGION" 2>/dev/null || true
+aws logs put-retention-policy --log-group-name "/aws/lambda/$FUNCTION_NAME" \
+  --retention-in-days "$LOG_RETENTION_DAYS" --region "$REGION"
+echo "Logs kept for $LOG_RETENTION_DAYS days."
+
+echo
+echo "== Upload notifications =="
+# S3 tells the function when each file has arrived, so looking up a share
+# never needs a (paid) listing of the bucket.
+aws lambda add-permission --function-name "$FUNCTION_NAME" --region "$REGION" \
+  --statement-id s3-upload-notifications --action lambda:InvokeFunction --principal s3.amazonaws.com \
+  --source-arn "arn:aws:s3:::$BUCKET_NAME" --source-account "$ACCOUNT_ID" >/dev/null 2>&1 || true
+cat > /tmp/peershare-notifications.json <<EOF
+{
+  "LambdaFunctionConfigurations": [
+    { "Id": "peershare-uploads", "LambdaFunctionArn": "$FUNCTION_ARN", "Events": ["s3:ObjectCreated:Put"] }
+  ]
+}
+EOF
+aws s3api put-bucket-notification-configuration --bucket "$BUCKET_NAME" --region "$REGION" \
+  --notification-configuration file:///tmp/peershare-notifications.json
+echo "S3 reports finished uploads to $FUNCTION_NAME."
+
+echo
+echo "== API Gateway =="
+# The routes the handler serves. Existing ones are left alone.
+ROUTES=("GET /limits" "POST /upload" "GET /share/{code}" "GET /download/{code}" "GET /download/{code}/{index}")
+# Pass API_ID to use an API that has a different name.
+API_ID="${API_ID:-$(aws apigatewayv2 get-apis --region "$REGION" \
+  --query "Items[?Name=='$API_NAME'].ApiId | [0]" --output text)}"
+if [ -z "$API_ID" ] || [ "$API_ID" = "None" ]; then
+  API_ID=$(aws apigatewayv2 create-api --name "$API_NAME" --protocol-type HTTP --region "$REGION" \
+    --cors-configuration 'AllowOrigins=*,AllowMethods=GET,POST,AllowHeaders=content-type' \
+    --query ApiId --output text)
+  aws apigatewayv2 create-stage --api-id "$API_ID" --stage-name '$default' --auto-deploy --region "$REGION" >/dev/null
+  echo "Created HTTP API $API_ID."
+fi
+
+INTEGRATION_ID=$(aws apigatewayv2 get-integrations --api-id "$API_ID" --region "$REGION" \
+  --query "Items[?IntegrationUri=='$FUNCTION_ARN'].IntegrationId | [0]" --output text)
+if [ -z "$INTEGRATION_ID" ] || [ "$INTEGRATION_ID" = "None" ]; then
+  INTEGRATION_ID=$(aws apigatewayv2 create-integration --api-id "$API_ID" --region "$REGION" \
+    --integration-type AWS_PROXY --integration-uri "$FUNCTION_ARN" --payload-format-version 2.0 \
+    --query IntegrationId --output text)
+  aws lambda add-permission --function-name "$FUNCTION_NAME" --region "$REGION" \
+    --statement-id "apigw-$API_ID" --action lambda:InvokeFunction --principal apigateway.amazonaws.com \
+    --source-arn "arn:aws:execute-api:$REGION:$ACCOUNT_ID:$API_ID/*" >/dev/null
+  echo "Connected the API to $FUNCTION_NAME."
+fi
+
+EXISTING_ROUTES=$(aws apigatewayv2 get-routes --api-id "$API_ID" --region "$REGION" \
+  --query 'Items[].RouteKey' --output text | tr '\t' '\n')
+for route in "${ROUTES[@]}"; do
+  if ! grep -qxF "$route" <<<"$EXISTING_ROUTES"; then
+    aws apigatewayv2 create-route --api-id "$API_ID" --route-key "$route" \
+      --target "integrations/$INTEGRATION_ID" --region "$REGION" >/dev/null
+    echo "Added route $route"
+  fi
+done
+
+# Stages without auto-deploy only pick up new routes after a deployment.
+for stage in $(aws apigatewayv2 get-stages --api-id "$API_ID" --region "$REGION" \
+    --query 'Items[?AutoDeploy!=`true`].StageName' --output text); do
+  aws apigatewayv2 create-deployment --api-id "$API_ID" --stage-name "$stage" --region "$REGION" >/dev/null
+  echo "Deployed stage $stage"
+done
+
+# Caps request volume, and with it Lambda and API Gateway charges, if someone floods the API.
+for stage in $(aws apigatewayv2 get-stages --api-id "$API_ID" --region "$REGION" \
+    --query 'Items[].StageName' --output text); do
+  aws apigatewayv2 update-stage --api-id "$API_ID" --stage-name "$stage" --region "$REGION" \
+    --default-route-settings "ThrottlingRateLimit=$THROTTLE_RATE,ThrottlingBurstLimit=$THROTTLE_BURST" >/dev/null
+  echo "Throttled stage $stage to $THROTTLE_RATE requests/second (bursts of $THROTTLE_BURST)"
+done
+
+echo
+echo "== Budget alert =="
+if [ -z "$BUDGET_EMAIL" ]; then
+  echo "Skipped. Set BUDGET_EMAIL to get an email when the month's bill passes \$$BUDGET_USD."
+elif aws budgets describe-budget --account-id "$ACCOUNT_ID" --budget-name peershare-monthly >/dev/null 2>&1; then
+  echo "Budget peershare-monthly already exists, skipping."
+else
+  # Alerts at 80% of actual spend and when the forecast passes 100%. It warns, it does not stop anything.
+  NOTIFY='"SubscriptionType":"EMAIL","Address":"'"$BUDGET_EMAIL"'"'
+  if aws budgets create-budget --account-id "$ACCOUNT_ID" \
+      --budget '{"BudgetName":"peershare-monthly","BudgetLimit":{"Amount":"'"$BUDGET_USD"'","Unit":"USD"},"TimeUnit":"MONTHLY","BudgetType":"COST"}' \
+      --notifications-with-subscribers '[
+        {"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":80,"ThresholdType":"PERCENTAGE"},"Subscribers":[{'"$NOTIFY"'}]},
+        {"Notification":{"NotificationType":"FORECASTED","ComparisonOperator":"GREATER_THAN","Threshold":100,"ThresholdType":"PERCENTAGE"},"Subscribers":[{'"$NOTIFY"'}]}]'; then
+    echo "Created budget peershare-monthly (\$$BUDGET_USD/month), alerts go to $BUDGET_EMAIL."
+  else
+    echo "Could not create the budget (the deploy user may lack budgets permissions). Everything else is deployed." >&2
+  fi
+fi
+
+API_URL=$(aws apigatewayv2 get-api --api-id "$API_ID" --region "$REGION" --query ApiEndpoint --output text)
+STAGE=$(aws apigatewayv2 get-stages --api-id "$API_ID" --region "$REGION" --query 'Items[0].StageName' --output text)
+if [ "$STAGE" != '$default' ]; then
+  API_URL="$API_URL/$STAGE"
+fi
 
 echo
 echo "=================================================================="
-echo "Backend URL: $FUNCTION_URL"
+echo "Backend URL: $API_URL"
 echo
-echo "Set this on the Vercel project (then redeploy the frontend):"
+echo "Set this on the Vercel project if it is not already (then redeploy the frontend):"
 echo "  vercel env add BACKEND_URL production"
-echo "  (paste: $FUNCTION_URL)"
+echo "  (paste: $API_URL)"
 echo "=================================================================="

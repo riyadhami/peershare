@@ -5,14 +5,16 @@ This is the frontend UI for the peershare P2P file sharing application. It's bui
 ## Features
 
 - Drag and drop file upload
-- File sharing via invite codes (port numbers)
+- Upload one or more files of any type (images, ZIP, PDF, text...) with progress
+- File sharing via six-character invite codes
+- Files go straight to S3, never through the backend
 - File downloading using invite codes
 - Modern, responsive UI
 
 ## Prerequisites
 
 - Node.js 18+ and npm
-- Java 11+ (for the backend)
+- The backend in [`../lambda_backend`](../lambda_backend), deployed or running locally
 
 ## Getting Started
 
@@ -45,32 +47,23 @@ npm start
 
 ## How to Use
 
-1. **Share a File**:
-   - Go to the "Share a File" tab
-   - Drag and drop a file or click to select one
-   - Once uploaded, you'll receive an invite code (port number)
-   - Share this invite code with anyone you want to share the file with
+1. **Share Files**:
+   - Go to the "Share Files" tab
+   - Drag and drop files or click to select them, then click "Share"
+   - Once uploaded, you'll receive an invite code
+   - Send this code to anyone you want to share the files with
 
-2. **Receive a File**:
-   - Go to the "Receive a File" tab
-   - Enter the invite code you received
-   - Click "Download File"
-   - The file will be downloaded to your device
+2. **Receive Files**:
+   - Go to the "Receive Files" tab
+   - Enter the invite code you received and click "Find Files"
+   - Download the files you want
 
 ## Backend Integration
 
-The UI communicates with the Java backend running on port 8080. Make sure the backend server is running before using the UI.
-
-To start the backend server:
-
-```bash
-cd ..  # Go back to the project root
-mvn clean package
-java -jar target/p2p-1.0-SNAPSHOT.jar
-```
+Requests to `/api/*` are forwarded to `BACKEND_URL` (default `http://localhost:8080`), which is read at build time. See [`../lambda_backend/README.md`](../lambda_backend/README.md) for deploying the backend or running it locally.
 
 ## Project Structure
 
 - `src/app`: Next.js app router pages
 - `src/components`: React components
-- `public`: Static assets
+- `src/lib`: API calls and formatting helpers
