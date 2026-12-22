@@ -1,76 +1,21 @@
-# PeerLink UI
+# peershare frontend
 
-This is the frontend UI for the PeerLink P2P file sharing application. It's built with Next.js, TypeScript, and Tailwind CSS.
+Next.js app that encrypts files in the browser ([`src/lib/crypto.ts`](src/lib/crypto.ts)),
+uploads them straight to S3, and decrypts them on download. See the
+[main README](../README.md) for how it fits together.
 
-## Features
+| File | Purpose |
+|---|---|
+| `src/lib/crypto.ts` | AES-GCM encryption of files and names, key in the link |
+| `src/lib/api.ts` | Calls to the backend and S3 |
+| `src/components/` | Share and receive screens |
+| `next.config.js` | Security headers (CSP, HSTS, no framing) |
 
-- Drag and drop file upload
-- File sharing via invite codes (port numbers)
-- File downloading using invite codes
-- Modern, responsive UI
-
-## Prerequisites
-
-- Node.js 18+ and npm
-- Java 11+ (for the backend)
-
-## Getting Started
-
-### Install Dependencies
+`NEXT_PUBLIC_API_URL` must be set at build time to the API Gateway address
+that `lambda_backend/deploy.sh` prints. On Vercel, set it in the project's
+environment variables and redeploy.
 
 ```bash
-cd ui
 npm install
+NEXT_PUBLIC_API_URL=http://localhost:8080 npm run dev
 ```
-
-### Development Server
-
-```bash
-npm run dev
-```
-
-This will start the development server on [http://localhost:3000](http://localhost:3000).
-
-### Build for Production
-
-```bash
-npm run build
-```
-
-### Start Production Server
-
-```bash
-npm start
-```
-
-## How to Use
-
-1. **Share a File**:
-   - Go to the "Share a File" tab
-   - Drag and drop a file or click to select one
-   - Once uploaded, you'll receive an invite code (port number)
-   - Share this invite code with anyone you want to share the file with
-
-2. **Receive a File**:
-   - Go to the "Receive a File" tab
-   - Enter the invite code you received
-   - Click "Download File"
-   - The file will be downloaded to your device
-
-## Backend Integration
-
-The UI communicates with the Java backend running on port 8080. Make sure the backend server is running before using the UI.
-
-To start the backend server:
-
-```bash
-cd ..  # Go back to the project root
-mvn clean package
-java -jar target/p2p-1.0-SNAPSHOT.jar
-```
-
-## Project Structure
-
-- `src/app`: Next.js app router pages
-- `src/components`: React components
-- `public`: Static assets
