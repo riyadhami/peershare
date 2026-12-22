@@ -78,13 +78,16 @@ export default function FileUpload() {
             Images, ZIP, PDF, text or any other type. Up to {limits.maxFiles} files,{' '}
             {formatSize(limits.maxUploadBytes)} in total.
           </p>
+          <p className="text-xs text-gray-500">
+            Files are encrypted in your browser before upload. Only people with the link can open them.
+          </p>
         </div>
       </div>
 
       {files.length > 0 && (
         <>
           <FileList
-            files={files.map((file) => ({ name: file.name, size: file.size, contentType: file.type }))}
+            files={files.map((file) => ({ name: file.name, size: file.size, type: file.type }))}
             renderAction={(index) => (
               <button
                 type="button"
@@ -104,7 +107,7 @@ export default function FileUpload() {
                 <div className="h-full bg-blue-500 transition-all" style={{ width: `${progress}%` }} />
               </div>
               <p className="mt-2 text-sm text-center text-gray-600">
-                {progress < 100 ? `Uploading... ${progress}%` : 'Finishing up...'}
+                {progress < 100 ? `Encrypting and uploading... ${progress}%` : 'Finishing up...'}
               </p>
             </div>
           ) : (

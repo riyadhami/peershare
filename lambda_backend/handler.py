@@ -1,35 +1,40 @@
 """
-peershare backend, AWS Lambda + S3 edition.
+peershare backend: AWS Lambda + S3.
 
-Lambda never touches file bytes. It hands out short-lived, signed S3 URLs and
-keeps a small manifest per share:
+Files are encrypted in the sender's browser (AES-GCM) before upload, and the
+key only ever travels inside the share link, after the "#", which browsers
+never send to a server. This Lambda, S3 and AWS only ever hold ciphertext:
+not the contents, not the file names, not the file types.
+
+The Lambda never touches file bytes either. It hands out short-lived signed
+S3 URLs and keeps a small manifest per share:
 
   GET  /limits                   -> upload limits, so the UI can show them.
-  POST /upload                   -> {"files": [{"name", "size", "contentType"}, ...]}
-                                    Picks an invite code, writes the manifest and
-                                    returns one presigned PUT URL per file.
-  GET  /share/{code}             -> file list and expiry time.
-  GET  /download/{code}/{index}  -> 302 to a presigned GET URL for one file.
-  GET  /download/{code}          -> the same for a share with a single file.
+  POST /upload                   -> {"files": [{"size", "meta"}, ...]}
+                                    size = encrypted size, meta = encrypted name/type.
+                                    Returns a share ID and one signed PUT URL per file.
+  GET  /share/{id}               -> encrypted file list and expiry time.
+  GET  /download/{id}/{index}    -> {"url": signed GET URL for one encrypted file}.
 
-S3 layout, all under the code's prefix so there is no database:
+S3 layout, all under the share ID's prefix so there is no database:
 
-  {code}/manifest.json   names, types, sizes and expiry time
-  {code}/{index}         the files themselves, keyed by position
+  {id}/manifest.json   sizes, encrypted metadata, expiry, which files arrived
+  {id}/{index}         the encrypted files, keyed by position
+  _usage/{date}.json   today's usage counters
 
-Each presigned PUT URL is signed for the exact size the browser announced, so
-the limits cannot be bypassed by uploading something bigger.
-
-Cost is capped by daily totals across all users: bytes uploaded, bytes
-downloaded, shares created and downloads started. They are kept in
-_usage/{date}.json and updated with conditional writes, so concurrent Lambdas
-cannot lose each other's counts. Every paid S3 write or listing happens only
-after a counter allows it; requests beyond the caps cost one S3 read.
-
-The previous frontend's API (5-digit codes) is no longer served: its upload
-links had no size limit, and its lookups cost an S3 listing per request.
+Guardrails, so nothing costs more than real use:
+- Each signed PUT URL only accepts the exact size that was announced.
+- Daily caps, for everyone together and per visitor, on shares, downloads
+  and bytes. Counters use conditional writes, so concurrent Lambdas cannot
+  lose counts. Visitors are identified by a keyed hash of their IP address.
+- S3 notifies the Lambda of each finished upload, so lookups only read the
+  manifest and never list the bucket.
+- Share IDs are 10 random characters (about 49 bits), so they cannot be
+  guessed, and are useless without the key anyway.
 """
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -42,36 +47,60 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, ParamValidationError
 
 BUCKET_NAME = os.environ["BUCKET_NAME"]
+# The site allowed to call this API from a browser, e.g. https://peershare.vercel.app
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
+# Secret for hashing visitor IP addresses, so raw addresses are never stored.
+IP_HASH_SECRET = os.environ.get("IP_HASH_SECRET", "").encode("utf-8")
+
 MB = 1024 * 1024
 GB = 1024 * MB
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * MB
 MAX_FILES = int(os.environ.get("MAX_FILES", "20"))
-# deploy.sh sets the bucket's lifecycle rule from this, so files outlive their code.
+# deploy.sh sets the bucket's lifecycle rule from this, so files outlive their link.
 SHARE_TTL_HOURS = max(1, min(int(os.environ.get("SHARE_TTL_HOURS", "24")), 7 * 24))
-# Totals per UTC day across all users. They cap storage, data transfer and
-# S3 request charges. Kept low on purpose; raise them only if people hit them.
-DAILY_UPLOAD_BYTES = int(float(os.environ.get("MAX_DAILY_UPLOAD_GB", "1")) * GB)
-DAILY_DOWNLOAD_BYTES = int(float(os.environ.get("MAX_DAILY_DOWNLOAD_GB", "2")) * GB)
-DAILY_SHARES = int(os.environ.get("MAX_DAILY_SHARES", "50"))
-DAILY_DOWNLOADS = int(os.environ.get("MAX_DAILY_DOWNLOADS", "200"))
+
+
+def _env_int(name: str, default: float, unit: int = 1) -> int:
+    return int(float(os.environ.get(name, str(default))) * unit)
+
+
+# Totals per UTC day. They cap storage, data transfer and S3 request charges.
+DAILY_LIMITS = {
+    "shares": _env_int("MAX_DAILY_SHARES", 50),
+    "downloads": _env_int("MAX_DAILY_DOWNLOADS", 200),
+    "uploadBytes": _env_int("MAX_DAILY_UPLOAD_GB", 1, GB),
+    "downloadBytes": _env_int("MAX_DAILY_DOWNLOAD_GB", 2, GB),
+}
+# The same per visitor, so one person cannot use up the day for everyone.
+VISITOR_DAILY_LIMITS = {
+    "shares": _env_int("MAX_VISITOR_DAILY_SHARES", 10),
+    "downloads": _env_int("MAX_VISITOR_DAILY_DOWNLOADS", 40),
+    "uploadBytes": _env_int("MAX_VISITOR_DAILY_UPLOAD_MB", 250, MB),
+    "downloadBytes": _env_int("MAX_VISITOR_DAILY_DOWNLOAD_MB", 500, MB),
+}
+
+# The browser stores a 12-byte IV and a 16-byte tag with every encrypted file.
+ENCRYPTION_OVERHEAD = 28
+MAX_META_LENGTH = 1024
+META_PATTERN = re.compile(r"[A-Za-z0-9_-]{40,1024}")
 
 # Signature is checked when a transfer starts, so this only has to cover
 # the time until the browser begins the last of its uploads.
 UPLOAD_URL_EXPIRES_IN = 3600
-# Kept as short as possible: a signed link can be fetched again until it
-# expires, and each fetch is data transfer you pay for. The browser follows
-# the redirect immediately, and S3 only checks expiry when a transfer starts.
+# A signed link can be fetched again until it expires, and each fetch is data
+# transfer you pay for. The browser uses it immediately.
 DOWNLOAD_URL_EXPIRES_IN = 10
 
 # No 0/O or 1/I/L, which are easily confused when read out.
-CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-CODE_LENGTH = 6
-CODE_PATTERN = re.compile(rf"[{CODE_ALPHABET}]{{{CODE_LENGTH}}}")
-CONTENT_TYPE_PATTERN = re.compile(r"[\w.+-]+/[\w.+-]+")
-DEFAULT_CONTENT_TYPE = "application/octet-stream"
-MAX_NAME_LENGTH = 200
+ID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+ID_LENGTH = 10
+ID_PATTERN = re.compile(rf"[{ID_ALPHABET}]{{{ID_LENGTH}}}")
+FILE_KEY_PATTERN = re.compile(rf"({ID_PATTERN.pattern})/(\d+)")
 
 s3 = boto3.client("s3", config=Config(signature_version="s3v4"))
+
+_CONFLICT_CODES = ("PreconditionFailed", "ConditionalRequestConflict", "412", "409")
+_MISSING_CODES = ("NoSuchKey", "404")
 
 
 class HttpError(Exception):
@@ -82,138 +111,110 @@ class HttpError(Exception):
 
 # ---- responses ---------------------------------------------------------
 
-def _response(status: int, body, extra_headers: dict | None = None) -> dict:
-    headers = {
-        "Access-Control-Allow-Origin": "*",
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-    }
-    if extra_headers:
-        headers.update(extra_headers)
+def _response(status: int, body) -> dict:
     return {
         "statusCode": status,
-        "headers": headers,
+        "headers": {
+            "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+            "Vary": "Origin",
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
         "body": body if isinstance(body, str) else json.dumps(body),
-    }
-
-
-def _redirect(url: str) -> dict:
-    return {
-        "statusCode": 302,
-        "headers": {"Location": url, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
-        "body": "",
     }
 
 
 # ---- helpers -----------------------------------------------------------
 
-def sanitize_filename(raw: str) -> str:
-    """Drops any folder part and characters that are unsafe in file names."""
-    name = re.split(r"[/\\]", raw)[-1]
-    name = re.sub(r'[\x00-\x1f\x7f"<>:|?*]', "_", name).strip()
-    if name in ("", ".", ".."):
-        return "unnamed-file"
-    if len(name) > MAX_NAME_LENGTH:
-        stem, dot, extension = name.rpartition(".")
-        if dot and stem and len(extension) <= 20:
-            name = stem[: MAX_NAME_LENGTH - len(extension) - 1] + "." + extension
-        else:
-            name = name[:MAX_NAME_LENGTH]
-    return name
-
-
-def make_unique(name: str, taken: set) -> str:
-    """Returns name, or "name (1).ext" and so on if that is taken (ignoring case)."""
-    stem, dot, extension = name.rpartition(".")
-    if not dot or not stem:
-        stem, extension = name, ""
-    suffix = f".{extension}" if extension else ""
-    candidate, number = name, 1
-    while candidate.lower() in taken:
-        candidate = f"{stem} ({number}){suffix}"
-        number += 1
-    taken.add(candidate.lower())
-    return candidate
-
-
-def content_disposition(name: str) -> str:
-    """Attachment header with an ASCII fallback and the exact UTF-8 name (RFC 6266)."""
-    ascii_name = re.sub(r'[^\x20-\x7e]|["\\%]', "_", name)
-    encoded = urllib.parse.quote(name, safe="")
-    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
-
-
-def _content_type(value) -> str:
-    if isinstance(value, str) and CONTENT_TYPE_PATTERN.fullmatch(value):
-        return value
-    return DEFAULT_CONTENT_TYPE
-
-
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _manifest_key(code: str) -> str:
-    return f"{code}/manifest.json"
+def _manifest_key(share_id: str) -> str:
+    return f"{share_id}/manifest.json"
 
 
-def _file_key(code: str, index: int) -> str:
-    return f"{code}/{index}"
+def _file_key(share_id: str, index: int) -> str:
+    return f"{share_id}/{index}"
+
+
+def _error_code(error: ClientError) -> str:
+    return error.response.get("Error", {}).get("Code", "")
+
+
+def _visitor(event: dict) -> str:
+    """A keyed hash of the caller's IP address. API Gateway sets sourceIp from
+    the network connection, so it cannot be faked with a header."""
+    ip = event.get("requestContext", {}).get("http", {}).get("sourceIp", "unknown")
+    return hmac.new(IP_HASH_SECRET, ip.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
 def _parse_json_body(event: dict) -> dict:
     body = event.get("body") or "{}"
+    if len(body) > 64 * 1024:
+        raise HttpError(413, "Request too large")
     if event.get("isBase64Encoded"):
         body = base64.b64decode(body).decode("utf-8")
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        raise HttpError(400, "Bad Request: body must be JSON")
+        raise HttpError(400, "Body must be JSON")
     if not isinstance(payload, dict):
-        raise HttpError(400, "Bad Request: body must be a JSON object")
+        raise HttpError(400, "Body must be a JSON object")
     return payload
 
 
-# ---- daily usage --------------------------------------------------------
+def _put_conditionally(key: str, body: str, condition: dict) -> None:
+    params = {"Bucket": BUCKET_NAME, "Key": key, "Body": body, "ContentType": "application/json"}
+    try:
+        s3.put_object(**params, **condition)
+    except ParamValidationError:
+        s3.put_object(**params)  # boto3 older than 1.35 cannot send conditions
 
+
+def _read_json(key: str) -> tuple[dict | None, str | None]:
+    """Returns the object's JSON and ETag, or (None, None) if it does not exist."""
+    try:
+        current = s3.get_object(Bucket=BUCKET_NAME, Key=key)
+    except ClientError as e:
+        if _error_code(e) in _MISSING_CODES:
+            return None, None
+        raise
+    return json.loads(current["Body"].read()), current["ETag"]
+
+
+# ---- daily usage --------------------------------------------------------
 
 def _usage_key() -> str:
     return f"_usage/{_now().date().isoformat()}.json"
 
 
-def _consume(amounts: dict[str, int], limits: dict[str, int], message: str) -> None:
-    """Adds amounts to today's counters, or raises 429 if any would pass its limit.
-
-    The read-modify-write is retried on conflict: S3 only accepts the write if
-    the object is still the version that was read (If-Match), or still absent
-    (If-None-Match).
-    """
+def _consume(amounts: dict[str, int], visitor: str, kind: str) -> None:
+    """Adds amounts to today's counters, for everyone and for this visitor, or
+    raises 429 if any would pass its limit. Retried on conflict: S3 only accepts
+    the write if the object is still the version that was read."""
     key = _usage_key()
     for _ in range(20):
-        try:
-            current = s3.get_object(Bucket=BUCKET_NAME, Key=key)
-            usage, condition = json.loads(current["Body"].read()), {"IfMatch": current["ETag"]}
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") not in ("NoSuchKey", "404"):
-                raise
-            usage, condition = {}, {"IfNoneMatch": "*"}
+        usage, etag = _read_json(key)
+        usage = usage or {"total": {}, "visitors": {}}
+        total, mine = usage["total"], usage["visitors"].setdefault(visitor, {})
 
         for counter, amount in amounts.items():
-            if usage.get(counter, 0) + amount > limits[counter]:
-                raise HttpError(429, message)
+            if mine.get(counter, 0) + amount > VISITOR_DAILY_LIMITS[counter]:
+                raise HttpError(429, f"You have reached today's {kind} limit. Please try again tomorrow.")
+            if total.get(counter, 0) + amount > DAILY_LIMITS[counter]:
+                raise HttpError(429, f"peershare has reached today's {kind} limit. Please try again tomorrow.")
         for counter, amount in amounts.items():
-            usage[counter] = usage.get(counter, 0) + amount
+            total[counter] = total.get(counter, 0) + amount
+            mine[counter] = mine.get(counter, 0) + amount
 
-        params = {"Bucket": BUCKET_NAME, "Key": key, "Body": json.dumps(usage), "ContentType": "application/json"}
+        condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
         try:
-            try:
-                s3.put_object(**params, **condition)
-            except ParamValidationError:
-                s3.put_object(**params)  # boto3 older than 1.35: counts may be slightly low under load
+            _put_conditionally(key, json.dumps(usage), condition)
             return
         except ClientError as e:
-            if e.response.get("Error", {}).get("Code") not in (
-                    "PreconditionFailed", "ConditionalRequestConflict", "412", "409"):
+            if _error_code(e) not in _CONFLICT_CODES:
                 raise
     raise HttpError(503, "The server is busy. Please try again in a moment.")
 
@@ -226,75 +227,53 @@ def _validate_files(files) -> list[dict]:
     if len(files) > MAX_FILES:
         raise HttpError(413, f"A share can hold at most {MAX_FILES} files")
 
-    validated, taken, total = [], set(), 0
+    validated = []
     for item in files:
         if not isinstance(item, dict):
-            raise HttpError(400, "Each file needs a name and a size")
-        size = item.get("size")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            raise HttpError(400, "Each file needs a name and a size")
-        total += size
-        name = make_unique(sanitize_filename(str(item.get("name") or "")), taken)
-        validated.append({"name": name, "contentType": _content_type(item.get("contentType")), "size": size})
+            raise HttpError(400, "Each file needs a size and encrypted metadata")
+        size, meta = item.get("size"), item.get("meta")
+        if not isinstance(size, int) or isinstance(size, bool) or size < ENCRYPTION_OVERHEAD:
+            raise HttpError(400, "Each file needs a size and encrypted metadata")
+        if not isinstance(meta, str) or not META_PATTERN.fullmatch(meta):
+            raise HttpError(400, "Each file needs a size and encrypted metadata")
+        validated.append({"size": size, "meta": meta})
 
-    if total > MAX_UPLOAD_BYTES:
-        raise HttpError(413, f"A share can be at most {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    plain_total = sum(f["size"] - ENCRYPTION_OVERHEAD for f in validated)
+    if plain_total > MAX_UPLOAD_BYTES:
+        raise HttpError(413, f"A share can be at most {MAX_UPLOAD_BYTES // MB} MB")
     return validated
 
 
-def _claim_code(manifest: dict) -> str:
-    """Writes the manifest under a new random code. The write only succeeds
-    if no object exists there yet, so two uploads can never share a code."""
-    body = json.dumps(manifest).encode("utf-8")
+def _claim_id(manifest: dict) -> str:
+    """Writes the manifest under a new random ID. The write only succeeds if
+    nothing exists there yet, so two shares can never get the same ID."""
+    body = json.dumps(manifest)
     for _ in range(5):
-        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
-        params = {"Bucket": BUCKET_NAME, "Key": _manifest_key(code), "Body": body, "ContentType": "application/json"}
+        share_id = "".join(secrets.choice(ID_ALPHABET) for _ in range(ID_LENGTH))
         try:
-            try:
-                s3.put_object(**params, IfNoneMatch="*")
-            except ParamValidationError:
-                # boto3 older than 1.35 cannot send conditional writes. With
-                # about 890 million codes, check-then-write is safe enough.
-                if _object_exists(params["Key"]):
-                    continue
-                s3.put_object(**params)
-            return code
+            _put_conditionally(_manifest_key(share_id), body, {"IfNoneMatch": "*"})
+            return share_id
         except ClientError as e:
-            if e.response.get("Error", {}).get("Code") not in ("PreconditionFailed", "ConditionalRequestConflict"):
+            if _error_code(e) not in _CONFLICT_CODES:
                 raise
-    raise RuntimeError("Could not allocate a free invite code")
+    raise RuntimeError("Could not allocate a free share ID")
 
 
-def _object_exists(key: str) -> bool:
-    try:
-        s3.head_object(Bucket=BUCKET_NAME, Key=key)
-        return True
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-            return False
-        raise
-
-
-def _load_share(code: str) -> dict:
-    code = code.strip().upper()
-    if not CODE_PATTERN.fullmatch(code):
-        raise HttpError(404, "This invite code is invalid or has expired")
-    try:
-        manifest = json.loads(s3.get_object(Bucket=BUCKET_NAME, Key=_manifest_key(code))["Body"].read())
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
-            raise HttpError(404, "This invite code is invalid or has expired")
-        raise
-    # S3 lifecycle rules only delete objects roughly a day later, so check here.
-    if datetime.fromisoformat(manifest["expiresAt"]) <= _now():
-        raise HttpError(404, "This invite code is invalid or has expired")
-    manifest["code"] = code
+def _load_share(share_id: str) -> dict:
+    share_id = share_id.strip().upper()
+    if not ID_PATTERN.fullmatch(share_id):
+        raise HttpError(404, "This link is invalid or has expired")
+    manifest, _ = _read_json(_manifest_key(share_id))
+    # S3 lifecycle rules only delete objects a day or so later, so check here.
+    if manifest is None or datetime.fromisoformat(manifest["expiresAt"]) <= _now():
+        raise HttpError(404, "This link is invalid or has expired")
+    manifest["id"] = share_id
     return manifest
 
 
 def _require_uploaded(share: dict) -> None:
     """Raises while the sender's browser is still uploading. Costs no S3 request:
-    S3 reports each finished upload (see handle_s3_event), which marks the manifest."""
+    S3 reports each finished upload (handle_s3_event), which marks the manifest."""
     if share.get("complete"):
         return
     if _now() - datetime.fromisoformat(share["createdAt"]) > timedelta(seconds=UPLOAD_URL_EXPIRES_IN):
@@ -303,57 +282,8 @@ def _require_uploaded(share: dict) -> None:
     raise HttpError(409, "These files are still being uploaded. Please try again in a moment.")
 
 
-def _mark_uploaded(code: str, index: int, size: int) -> None:
-    """Records one finished file in the manifest, and marks the share complete
-    once all are there. Retried on conflict, as several files can finish at once."""
-    key = _manifest_key(code)
-    for _ in range(20):
-        try:
-            current = s3.get_object(Bucket=BUCKET_NAME, Key=key)
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
-                return
-            raise
-        manifest = json.loads(current["Body"].read())
-        uploaded = set(manifest.get("uploaded", []))
-        if index in uploaded or index >= len(manifest["files"]) or manifest["files"][index]["size"] != size:
-            return
-        uploaded.add(index)
-        manifest["uploaded"] = sorted(uploaded)
-        manifest["complete"] = len(uploaded) == len(manifest["files"])
-        try:
-            try:
-                s3.put_object(Bucket=BUCKET_NAME, Key=key, Body=json.dumps(manifest),
-                              ContentType="application/json", IfMatch=current["ETag"])
-            except ParamValidationError:
-                s3.put_object(Bucket=BUCKET_NAME, Key=key, Body=json.dumps(manifest), ContentType="application/json")
-            return
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") not in (
-                    "PreconditionFailed", "ConditionalRequestConflict", "412", "409"):
-                raise
-    raise RuntimeError(f"Could not update manifest {key}")
-
-
-FILE_KEY_PATTERN = re.compile(rf"({CODE_PATTERN.pattern})/(\d+)")
-
-
-def handle_s3_event(event: dict) -> None:
-    """Called by S3 for every object written to the bucket (set up by deploy.sh)."""
-    for record in event.get("Records", []):
-        obj = record.get("s3", {}).get("object", {})
-        match = FILE_KEY_PATTERN.fullmatch(urllib.parse.unquote_plus(obj.get("key", "")))
-        if match:  # manifests and usage counters are ignored
-            _mark_uploaded(match.group(1), int(match.group(2)), obj.get("size", -1))
-
-
 def _public_view(share: dict) -> dict:
-    return {
-        "code": share["code"],
-        "files": share["files"],
-        "totalSize": share["totalSize"],
-        "expiresAt": share["expiresAt"],
-    }
+    return {"id": share["id"], "files": share["files"], "expiresAt": share["expiresAt"]}
 
 
 def handle_limits() -> dict:
@@ -366,76 +296,100 @@ def handle_limits() -> dict:
 
 def handle_upload(event: dict) -> dict:
     payload = _parse_json_body(event)
-    if "files" not in payload and "filename" in payload:
+    if "files" not in payload:
         raise HttpError(410, "This page is out of date. Please reload it and try again.")
 
-    files = _validate_files(payload.get("files"))
+    files = _validate_files(payload["files"])
     # Counted when the links are handed out, because nothing can stop the upload after that.
-    _consume({"shares": 1, "uploadBytes": sum(f["size"] for f in files)},
-             {"shares": DAILY_SHARES, "uploadBytes": DAILY_UPLOAD_BYTES},
-             "peershare has reached today's upload limit. Please try again tomorrow.")
+    _consume({"shares": 1, "uploadBytes": sum(f["size"] for f in files)}, _visitor(event), "upload")
+
     now = _now()
     manifest = {
-        "version": 1,
+        "version": 2,
         "files": files,
-        "totalSize": sum(f["size"] for f in files),
         "createdAt": now.isoformat(),
         "expiresAt": (now + timedelta(hours=SHARE_TTL_HOURS)).isoformat(),
     }
-    code = _claim_code(manifest)
+    share_id = _claim_id(manifest)
 
-    uploads = []
-    for index, file in enumerate(files):
-        url = s3.generate_presigned_url(
+    uploads = [
+        s3.generate_presigned_url(
             "put_object",
             Params={
                 "Bucket": BUCKET_NAME,
-                "Key": _file_key(code, index),
-                "ContentType": file["contentType"],
+                "Key": _file_key(share_id, index),
+                "ContentType": "application/octet-stream",
                 "ContentLength": file["size"],
             },
             ExpiresIn=UPLOAD_URL_EXPIRES_IN,
         )
-        uploads.append({"url": url, "contentType": file["contentType"]})
+        for index, file in enumerate(files)
+    ]
+    return _response(200, {"id": share_id, "expiresAt": manifest["expiresAt"], "uploads": uploads})
 
-    manifest["code"] = code
-    return _response(200, {**_public_view(manifest), "uploads": uploads})
 
-
-def handle_share(code: str) -> dict:
-    share = _load_share(code)
+def handle_share(share_id: str) -> dict:
+    share = _load_share(share_id)
     _require_uploaded(share)
     return _response(200, _public_view(share))
 
 
-def handle_download(code: str, index_str: str | None) -> dict:
-    share = _load_share(code)
-    if index_str is None:
-        if len(share["files"]) != 1:
-            raise HttpError(400, "This share has several files. Download them one at a time.")
-        index = 0
-    elif index_str.isdigit() and int(index_str) < len(share["files"]):
-        index = int(index_str)
-    else:
+def handle_download(event: dict, share_id: str, index_str: str) -> dict:
+    share = _load_share(share_id)
+    if not index_str.isdigit() or int(index_str) >= len(share["files"]):
         raise HttpError(404, "File not found")
     _require_uploaded(share)
 
-    file = share["files"][index]
-    _consume({"downloads": 1, "downloadBytes": file["size"]},
-             {"downloads": DAILY_DOWNLOADS, "downloadBytes": DAILY_DOWNLOAD_BYTES},
-             "peershare has reached today's download limit. Please try again tomorrow.")
+    index = int(index_str)
+    size = share["files"][index]["size"]
+    _consume({"downloads": 1, "downloadBytes": size}, _visitor(event), "download")
     url = s3.generate_presigned_url(
         "get_object",
         Params={
             "Bucket": BUCKET_NAME,
-            "Key": _file_key(share["code"], index),
-            # Always "attachment", so a shared HTML or SVG file is saved, never opened.
-            "ResponseContentDisposition": content_disposition(file["name"]),
-            "ResponseContentType": file["contentType"],
+            "Key": _file_key(share["id"], index),
+            "ResponseContentType": "application/octet-stream",
+            "ResponseContentDisposition": "attachment",
         },
         ExpiresIn=DOWNLOAD_URL_EXPIRES_IN,
     )
-    return _redirect(url)
+    return _response(200, {"url": url})
+
+
+# ---- upload notifications from S3 ---------------------------------------
+
+def _mark_uploaded(share_id: str, index: int, size: int) -> None:
+    """Records one finished file in the manifest, and marks the share complete
+    once all are there. Retried on conflict, as several files can finish at once."""
+    key = _manifest_key(share_id)
+    for _ in range(20):
+        manifest, etag = _read_json(key)
+        if manifest is None:
+            return
+        uploaded = set(manifest.get("uploaded", []))
+        if index in uploaded or index >= len(manifest["files"]) or manifest["files"][index]["size"] != size:
+            return
+        uploaded.add(index)
+        manifest["uploaded"] = sorted(uploaded)
+        manifest["complete"] = len(uploaded) == len(manifest["files"])
+        try:
+            _put_conditionally(key, json.dumps(manifest), {"IfMatch": etag})
+            return
+        except ClientError as e:
+            if _error_code(e) not in _CONFLICT_CODES:
+                raise
+    raise RuntimeError(f"Could not update manifest {key}")
+
+
+def handle_s3_event(event: dict) -> None:
+    """Called by S3 for every object written to the bucket (set up by deploy.sh)."""
+    for record in event.get("Records", []):
+        if record.get("eventSource") not in (None, "aws:s3"):
+            continue
+        obj = record.get("s3", {}).get("object", {})
+        match = FILE_KEY_PATTERN.fullmatch(urllib.parse.unquote_plus(obj.get("key", "")))
+        if match:  # manifests and usage counters are ignored
+            _mark_uploaded(match.group(1), int(match.group(2)), obj.get("size", -1))
 
 
 # ---- routing -----------------------------------------------------------
@@ -447,27 +401,31 @@ def _route(method: str, parts: list[str], event: dict) -> dict:
         return handle_upload(event)
     if method == "GET" and len(parts) == 2 and parts[0] == "share":
         return handle_share(parts[1])
-    if method == "GET" and len(parts) in (2, 3) and parts[0] == "download":
-        return handle_download(parts[1], parts[2] if len(parts) == 3 else None)
+    if method == "GET" and len(parts) == 3 and parts[0] == "download":
+        return handle_download(event, parts[1], parts[2])
     raise HttpError(404, "Not Found")
 
 
 def lambda_handler(event: dict, context) -> dict | None:
     if "Records" in event:
         return handle_s3_event(event)
+
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
     path = urllib.parse.unquote(event.get("rawPath", "/"))
     parts = [part for part in path.split("/") if part]
 
     if method == "OPTIONS":
-        return _response(204, "", {
+        response = _response(204, "")
+        response["headers"].update({
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Max-Age": "3600",
         })
+        return response
     try:
         return _route(method, parts, event)
     except HttpError as e:
         return _response(e.status, {"error": str(e)})
     except Exception as e:  # noqa: BLE001 - never leak internals to the client
-        print(f"Unhandled error for {method} {path}: {e!r}")
+        print(f"Unhandled error for {method} {parts[:1]}: {type(e).__name__}: {e}")
         return _response(500, {"error": "Something went wrong on the server"})

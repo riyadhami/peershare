@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Provisions the AWS side of peershare: an S3 bucket (private, presigned-URL
-# access only, objects auto-expire after 1 day), an IAM role for Lambda,
-# the Lambda function itself, and an API Gateway HTTP API in front of it.
+# Provisions the AWS side of peershare: a private S3 bucket (signed-URL access
+# only, HTTPS only, objects deleted after their share expires), an IAM role,
+# the Lambda function, and an API Gateway HTTP API in front of it, each locked
+# to the site at SITE_URL and capped so that cost follows real use.
+#
+# Usage:  SITE_URL=https://your-site.vercel.app [BUDGET_EMAIL=you@example.com] ./deploy.sh
 #
 # Safe to re-run: each step checks whether its resource already exists
 # before creating it, and the function code is always re-uploaded.
 set -euo pipefail
 export AWS_PAGER=""
 
+# The site allowed to use the API and S3 from a browser, e.g. https://peershare.vercel.app
+SITE_URL="${SITE_URL:-}"
 REGION="${AWS_REGION:-us-east-1}"
 FUNCTION_NAME="${FUNCTION_NAME:-peershare-backend}"
 ROLE_NAME="${ROLE_NAME:-peershare-lambda-role}"
@@ -21,6 +26,11 @@ MAX_DAILY_UPLOAD_GB="${MAX_DAILY_UPLOAD_GB:-1}"
 MAX_DAILY_DOWNLOAD_GB="${MAX_DAILY_DOWNLOAD_GB:-2}"
 MAX_DAILY_SHARES="${MAX_DAILY_SHARES:-50}"
 MAX_DAILY_DOWNLOADS="${MAX_DAILY_DOWNLOADS:-200}"
+# The same per visitor (by IP address), so one person cannot use up the day for all.
+MAX_VISITOR_DAILY_UPLOAD_MB="${MAX_VISITOR_DAILY_UPLOAD_MB:-250}"
+MAX_VISITOR_DAILY_DOWNLOAD_MB="${MAX_VISITOR_DAILY_DOWNLOAD_MB:-500}"
+MAX_VISITOR_DAILY_SHARES="${MAX_VISITOR_DAILY_SHARES:-10}"
+MAX_VISITOR_DAILY_DOWNLOADS="${MAX_VISITOR_DAILY_DOWNLOADS:-40}"
 # API Gateway throttling for all callers together: requests per second, and burst.
 THROTTLE_RATE="${THROTTLE_RATE:-2}"
 THROTTLE_BURST="${THROTTLE_BURST:-5}"
@@ -33,6 +43,12 @@ LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-3}"
 BUDGET_EMAIL="${BUDGET_EMAIL:-}"
 BUDGET_USD="${BUDGET_USD:-1}"
 
+SITE_URL="${SITE_URL%/}"
+if ! [[ "$SITE_URL" =~ ^https://[A-Za-z0-9.-]+$ || "$SITE_URL" =~ ^http://localhost(:[0-9]+)?$ ]]; then
+  echo "Set SITE_URL to your site's address, e.g. SITE_URL=https://peershare.vercel.app ./deploy.sh" >&2
+  echo "Only that site will be allowed to use the API and the bucket from a browser." >&2
+  exit 1
+fi
 if ! [[ "$SHARE_TTL_HOURS" =~ ^[0-9]+$ ]] || [ "$SHARE_TTL_HOURS" -lt 1 ] || [ "$SHARE_TTL_HOURS" -gt 168 ]; then
   echo "SHARE_TTL_HOURS must be between 1 and 168 (7 days)." >&2
   exit 1
@@ -52,12 +68,14 @@ fi
 
 cd "$(dirname "$0")"
 
+echo "Site:        $SITE_URL"
 echo "Region:      $REGION"
 echo "Bucket:      $BUCKET_NAME"
 echo "Function:    $FUNCTION_NAME"
 echo "IAM role:    $ROLE_NAME"
 echo "Limits:      ${MAX_UPLOAD_MB} MB, ${MAX_FILES} files, ${SHARE_TTL_HOURS} hours"
 echo "Daily caps:  ${MAX_DAILY_UPLOAD_GB} GB up, ${MAX_DAILY_DOWNLOAD_GB} GB down, ${MAX_DAILY_SHARES} shares, ${MAX_DAILY_DOWNLOADS} downloads"
+echo "Per visitor: ${MAX_VISITOR_DAILY_UPLOAD_MB} MB up, ${MAX_VISITOR_DAILY_DOWNLOAD_MB} MB down, ${MAX_VISITOR_DAILY_SHARES} shares, ${MAX_VISITOR_DAILY_DOWNLOADS} downloads"
 echo
 
 echo "== S3 bucket =="
@@ -73,23 +91,45 @@ else
   echo "Created bucket $BUCKET_NAME."
 fi
 
-# CORS: lets the browser PUT directly to S3 (upload) and read the
-# redirected GET response (download) cross-origin from the Vercel domain.
-# The actual access control is the presigned URL signature, not CORS.
-cat > /tmp/peershare-cors.json <<'EOF'
+# Private, whatever else changes: no public access, encrypted at rest (free
+# SSE-S3), and HTTPS only. Files are also end-to-end encrypted by the browser.
+aws s3api put-public-access-block --bucket "$BUCKET_NAME" --region "$REGION" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-encryption --bucket "$BUCKET_NAME" --region "$REGION" --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+cat > /tmp/peershare-bucket-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "HttpsOnly",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::$BUCKET_NAME", "arn:aws:s3:::$BUCKET_NAME/*"],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    }
+  ]
+}
+EOF
+aws s3api put-bucket-policy --bucket "$BUCKET_NAME" --policy file:///tmp/peershare-bucket-policy.json --region "$REGION"
+
+# CORS: lets the site's pages upload to and download from S3 directly. Access
+# itself is controlled by the signed URLs; this stops other sites using them.
+cat > /tmp/peershare-cors.json <<EOF
 {
   "CORSRules": [
     {
-      "AllowedOrigins": ["*"],
+      "AllowedOrigins": ["$SITE_URL"],
       "AllowedMethods": ["GET", "PUT"],
-      "AllowedHeaders": ["*"],
-      "ExposeHeaders": ["ETag"],
-      "MaxAgeSeconds": 3000
+      "AllowedHeaders": ["content-type"],
+      "MaxAgeSeconds": 3600
     }
   ]
 }
 EOF
 aws s3api put-bucket-cors --bucket "$BUCKET_NAME" --cors-configuration file:///tmp/peershare-cors.json --region "$REGION"
+echo "Private, encrypted at rest, HTTPS only, usable from $SITE_URL only."
 
 # Lifecycle: objects are deleted LIFECYCLE_DAYS after upload, so storage
 # cost stays near zero. The Lambda itself stops honouring a code after
@@ -110,7 +150,7 @@ cat > /tmp/peershare-lifecycle.json <<EOF
 EOF
 aws s3api put-bucket-lifecycle-configuration --bucket "$BUCKET_NAME" \
   --lifecycle-configuration file:///tmp/peershare-lifecycle.json --region "$REGION"
-echo "CORS + ${LIFECYCLE_DAYS}-day expiry lifecycle rule applied."
+echo "Files deleted ${LIFECYCLE_DAYS} day(s) after upload."
 # Versioning would keep a paid copy of every deleted file. The rule above also
 # expires old versions, but warn so it can be switched off.
 if [ "$(aws s3api get-bucket-versioning --bucket "$BUCKET_NAME" --region "$REGION" --query Status --output text)" = "Enabled" ]; then
@@ -144,8 +184,14 @@ cat > /tmp/peershare-s3-policy.json <<EOF
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:GetObject", "s3:ListBucket"],
-      "Resource": ["arn:aws:s3:::$BUCKET_NAME", "arn:aws:s3:::$BUCKET_NAME/*"]
+      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Resource": "arn:aws:s3:::$BUCKET_NAME/*"
+    },
+    {
+      "Comment": "Lets a missing object read as 'not found' rather than 'access denied'. The function never lists.",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::$BUCKET_NAME"
     }
   ]
 }
@@ -157,7 +203,19 @@ echo "Role ARN: $ROLE_ARN"
 echo
 
 echo "== Lambda function =="
-ENVIRONMENT="Variables={BUCKET_NAME=$BUCKET_NAME,MAX_UPLOAD_MB=$MAX_UPLOAD_MB,MAX_FILES=$MAX_FILES,SHARE_TTL_HOURS=$SHARE_TTL_HOURS,MAX_DAILY_UPLOAD_GB=$MAX_DAILY_UPLOAD_GB,MAX_DAILY_DOWNLOAD_GB=$MAX_DAILY_DOWNLOAD_GB,MAX_DAILY_SHARES=$MAX_DAILY_SHARES,MAX_DAILY_DOWNLOADS=$MAX_DAILY_DOWNLOADS}"
+# Secret for hashing visitors' IP addresses, so raw addresses are never stored.
+# Kept across deploys, so today's per-visitor counts stay valid.
+IP_HASH_SECRET=$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --region "$REGION" \
+  --query 'Environment.Variables.IP_HASH_SECRET' --output text 2>/dev/null || true)
+if ! [[ "$IP_HASH_SECRET" =~ ^[0-9a-f]{64}$ ]]; then
+  IP_HASH_SECRET=$(openssl rand -hex 32)
+fi
+ENVIRONMENT="Variables={BUCKET_NAME=$BUCKET_NAME,ALLOWED_ORIGIN=$SITE_URL,IP_HASH_SECRET=$IP_HASH_SECRET,\
+MAX_UPLOAD_MB=$MAX_UPLOAD_MB,MAX_FILES=$MAX_FILES,SHARE_TTL_HOURS=$SHARE_TTL_HOURS,\
+MAX_DAILY_UPLOAD_GB=$MAX_DAILY_UPLOAD_GB,MAX_DAILY_DOWNLOAD_GB=$MAX_DAILY_DOWNLOAD_GB,\
+MAX_DAILY_SHARES=$MAX_DAILY_SHARES,MAX_DAILY_DOWNLOADS=$MAX_DAILY_DOWNLOADS,\
+MAX_VISITOR_DAILY_UPLOAD_MB=$MAX_VISITOR_DAILY_UPLOAD_MB,MAX_VISITOR_DAILY_DOWNLOAD_MB=$MAX_VISITOR_DAILY_DOWNLOAD_MB,\
+MAX_VISITOR_DAILY_SHARES=$MAX_VISITOR_DAILY_SHARES,MAX_VISITOR_DAILY_DOWNLOADS=$MAX_VISITOR_DAILY_DOWNLOADS}"
 rm -f function.zip
 zip -j function.zip handler.py >/dev/null
 echo "Packaged function.zip"
@@ -199,6 +257,12 @@ aws logs put-retention-policy --log-group-name "/aws/lambda/$FUNCTION_NAME" \
   --retention-in-days "$LOG_RETENTION_DAYS" --region "$REGION"
 echo "Logs kept for $LOG_RETENTION_DAYS days."
 
+# A function URL is a second, unthrottled way in. The API Gateway is the only one needed.
+if aws lambda get-function-url-config --function-name "$FUNCTION_NAME" --region "$REGION" >/dev/null 2>&1; then
+  aws lambda delete-function-url-config --function-name "$FUNCTION_NAME" --region "$REGION"
+  echo "Removed the function's direct URL; only the API Gateway can call it."
+fi
+
 echo
 echo "== Upload notifications =="
 # S3 tells the function when each file has arrived, so looking up a share
@@ -220,13 +284,14 @@ echo "S3 reports finished uploads to $FUNCTION_NAME."
 echo
 echo "== API Gateway =="
 # The routes the handler serves. Existing ones are left alone.
-ROUTES=("GET /limits" "POST /upload" "GET /share/{code}" "GET /download/{code}" "GET /download/{code}/{index}")
+# Routes the handler serves. Any other route on the API is removed, so stray
+# requests are refused by API Gateway without running (and billing) the function.
+ROUTES=("GET /limits" "POST /upload" "GET /share/{code}" "GET /download/{code}/{index}")
 # Pass API_ID to use an API that has a different name.
 API_ID="${API_ID:-$(aws apigatewayv2 get-apis --region "$REGION" \
   --query "Items[?Name=='$API_NAME'].ApiId | [0]" --output text)}"
 if [ -z "$API_ID" ] || [ "$API_ID" = "None" ]; then
   API_ID=$(aws apigatewayv2 create-api --name "$API_NAME" --protocol-type HTTP --region "$REGION" \
-    --cors-configuration 'AllowOrigins=*,AllowMethods=GET,POST,AllowHeaders=content-type' \
     --query ApiId --output text)
   aws apigatewayv2 create-stage --api-id "$API_ID" --stage-name '$default' --auto-deploy --region "$REGION" >/dev/null
   echo "Created HTTP API $API_ID."
@@ -243,6 +308,21 @@ if [ -z "$INTEGRATION_ID" ] || [ "$INTEGRATION_ID" = "None" ]; then
     --source-arn "arn:aws:execute-api:$REGION:$ACCOUNT_ID:$API_ID/*" >/dev/null
   echo "Connected the API to $FUNCTION_NAME."
 fi
+
+# Only the site may call the API from a browser.
+aws apigatewayv2 update-api --api-id "$API_ID" --region "$REGION" --cors-configuration \
+  "AllowOrigins=$SITE_URL,AllowMethods=GET,POST,OPTIONS,AllowHeaders=content-type,MaxAge=3600" >/dev/null
+echo "API usable from $SITE_URL only."
+
+aws apigatewayv2 get-routes --api-id "$API_ID" --region "$REGION" \
+  --query 'Items[].[RouteId,RouteKey]' --output text | while IFS=$'\t' read -r route_id route_key; do
+  keep=false
+  for route in "${ROUTES[@]}"; do [ "$route" = "$route_key" ] && keep=true; done
+  if [ "$keep" = false ]; then
+    aws apigatewayv2 delete-route --api-id "$API_ID" --route-id "$route_id" --region "$REGION"
+    echo "Removed unused route $route_key"
+  fi
+done
 
 EXISTING_ROUTES=$(aws apigatewayv2 get-routes --api-id "$API_ID" --region "$REGION" \
   --query 'Items[].RouteKey' --output text | tr '\t' '\n')
@@ -299,7 +379,5 @@ echo
 echo "=================================================================="
 echo "Backend URL: $API_URL"
 echo
-echo "Set this on the Vercel project if it is not already (then redeploy the frontend):"
-echo "  vercel env add BACKEND_URL production"
-echo "  (paste: $API_URL)"
+echo "On Vercel, set NEXT_PUBLIC_API_URL to this address, then redeploy the frontend."
 echo "=================================================================="

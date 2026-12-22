@@ -1,50 +1,31 @@
-# peershare backend — AWS Lambda + S3 edition
+# peershare backend: AWS Lambda + S3
 
-A second, alternative backend for peershare (the original raw-socket version in
-[`../p2p`](../p2p) still exists and still works for local/VM hosting — this is
-for when you want the frontend on Vercel and a pay-per-request AWS backend
-instead of an always-on VM).
-
-## Why this looks different from the socket version
-
-Lambda can't keep a `socket.listen()` open between requests, and each
-invocation may run on a different machine with no shared memory or disk —
-see the conversation that led here for the full reasoning. So the design
-changes from "raw TCP P2P transfer" to "stateless signed-URL handoff":
+One Python Lambda that hands out short-lived signed S3 links. It never
+handles file contents, and everything it stores is already encrypted by the
+browser (see the [main README](../README.md)).
 
 | Request | What happens |
 |---|---|
-| `GET /limits` | Returns the upload limits, so the UI can show them. |
-| `POST /upload` | Body `{"files": [{"name", "size", "contentType"}, ...]}`. Lambda picks a six-character invite code, writes a small manifest to S3 and returns one **presigned S3 PUT URL** per file. The browser uploads each file **directly to S3**, bypassing Lambda's ~6MB payload limit entirely. |
-| `GET /share/{code}` | Returns the file names, sizes and expiry time. Answers 409 while the sender is still uploading. |
-| `GET /download/{code}/{index}` | **302-redirects** to a presigned GET URL for one file, counted from 0. The browser downloads straight from S3. |
-| `GET /download/{code}` | The same, for a share with a single file. |
+| `GET /limits` | The upload limits, so the UI can show them. |
+| `POST /upload` | Body `{"files": [{"size", "meta"}, ...]}`: encrypted sizes and encrypted names. Returns a 10-character share ID and one signed S3 upload URL per file, each accepting only that exact size. |
+| `GET /share/{id}` | The encrypted file list and expiry time. 409 while the sender is still uploading. |
+| `GET /download/{id}/{index}` | `{"url": ...}`, a signed S3 link to one encrypted file, valid for 10 seconds. |
 
-Any file type works (images, ZIP, PDF, text, video...). Downloads are always
-sent as attachments, so a shared HTML or SVG file is saved, never opened in the browser.
+S3 layout, which is the whole "database":
 
-Each share lives under its code's S3 prefix: `{code}/manifest.json` plus
-`{code}/0`, `{code}/1`, ... — that's the entire "database," and it's why this
-works statelessly across however many parallel Lambda instances AWS decides
-to run.
-
-**Limits.** Each upload URL is signed for the exact size the browser announced,
-so S3 rejects anything bigger and the limits below cannot be bypassed. The
-manifest records an expiry time that Lambda checks; the bucket's lifecycle
-rule removes the objects afterwards.
+```
+{id}/manifest.json    encrypted names, sizes, expiry, which files arrived
+{id}/0, {id}/1, ...   the encrypted files
+_usage/{date}.json    today's usage counters, in total and per visitor
+```
 
 **Finished uploads.** S3 notifies the Lambda each time a file is written, and
 the Lambda marks it in the manifest. Looking up a share therefore only reads
 the manifest; it never lists the bucket, which S3 bills like a write.
 
-**Older frontend.** Its API (5-digit codes) is no longer served: its upload
-links had no size limit, and its lookups listed the bucket on every request.
-Its upload call answers "please reload the page".
-
-The bucket stays **private** (default S3 "block public access" settings are
-untouched). The only way to read or write an object is with a valid,
-time-limited, cryptographically signed URL — there is no public bucket
-policy.
+**Visitors** are told apart by a keyed hash of their IP address, as API
+Gateway sees it. The browser calls the API directly for this reason; behind a
+proxy every visitor would look the same.
 
 ## What you need
 
@@ -59,10 +40,11 @@ policy.
 
 ```bash
 cd lambda_backend
-./deploy.sh
+SITE_URL=https://your-site.vercel.app ./deploy.sh
 ```
 
-Optional environment variables (all have defaults):
+`SITE_URL` is required: only that site may call the API and the bucket from a
+browser. The other settings have defaults:
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -73,11 +55,13 @@ Optional environment variables (all have defaults):
 | `API_NAME` / `API_ID` | `peershare-api` | HTTP API to add the routes to |
 | `MAX_UPLOAD_MB` | `100` | Total size of one share |
 | `MAX_FILES` | `20` | Files in one share |
-| `SHARE_TTL_HOURS` | `24` | How long an invite code works, 1 to 168. The bucket's lifecycle rule is set to match. |
+| `SHARE_TTL_HOURS` | `24` | How long a link works, 1 to 168. The bucket's lifecycle rule is set to match. |
 | `MAX_DAILY_UPLOAD_GB` | `1` | Total uploads per UTC day, all users together |
 | `MAX_DAILY_DOWNLOAD_GB` | `2` | Total downloads per UTC day, all users together |
 | `MAX_DAILY_SHARES` | `50` | Shares created per UTC day |
 | `MAX_DAILY_DOWNLOADS` | `200` | Downloads started per UTC day |
+| `MAX_VISITOR_DAILY_UPLOAD_MB` / `_DOWNLOAD_MB` | `250` / `500` | The same per visitor |
+| `MAX_VISITOR_DAILY_SHARES` / `_DOWNLOADS` | `10` / `40` | The same per visitor |
 | `THROTTLE_RATE` / `THROTTLE_BURST` | `2` / `5` | API Gateway requests per second, all callers together |
 | `LAMBDA_CONCURRENCY` | `3` | Copies of the function that may run at once |
 | `LAMBDA_TIMEOUT` / `LAMBDA_MEMORY_MB` | `5` / `128` | Seconds and memory per run |
@@ -87,28 +71,20 @@ Optional environment variables (all have defaults):
 `BUCKET_NAME` defaults to the bucket the function already uses, or a new
 `peershare-files-<timestamp>` on the first deploy.
 
+Besides the function, the script makes sure that:
+
+- the bucket blocks public access, encrypts at rest, refuses plain HTTP and
+  allows CORS from `SITE_URL` only;
+- the function's role can only read and write objects in that bucket;
+- the API allows CORS from `SITE_URL` only, has only the routes above, and is
+  throttled; the function has no second, direct URL;
+- a secret for hashing visitor IPs exists (kept across deploys).
+
 The script is safe to re-run — it skips creating resources that already
 exist, and always re-uploads the latest `handler.py`.
 
-It also adds any missing routes to the API Gateway HTTP API and, at the end, prints its URL, e.g.:
-
-```
-https://abc123xyz.execute-api.us-east-1.amazonaws.com
-```
-
-## Wire it up to the Vercel frontend
-
-```bash
-cd ../ui
-vercel env add BACKEND_URL production
-# paste the URL printed above (no trailing slash)
-vercel --prod
-```
-
-`next.config.js` forwards everything under `/api/` to `BACKEND_URL`.
-
-Deploy the backend first, then the frontend: the new frontend needs the new
-routes, while the old one keeps working with the new backend.
+At the end it prints the API address. On Vercel, set `NEXT_PUBLIC_API_URL` to
+it and redeploy the frontend.
 
 ## Cost
 
@@ -139,9 +115,10 @@ What the caps cannot fully cover:
 
 - A signed download link can be fetched again until it expires. Links last
   only 10 seconds; the browser uses them immediately.
-- The caps and throttling are shared by everyone, so one heavy user can use up
-  the day for all. HTTP APIs do not support AWS WAF, which is how per-visitor
-  limits are normally added.
+- Per-visitor caps go by IP address, so someone with many addresses can still
+  use up the day's total. The total caps still bound the bill.
+- Throttling is shared by everyone, so a flood of requests can make the site
+  slow for others for as long as it lasts.
 
 ## Testing locally
 
@@ -160,7 +137,8 @@ python -m unittest test_handler -v
 
 With the same variables, `python local_server.py` serves the API on
 http://localhost:8080 for running the UI against (create the bucket first, for
-example by running the tests once). Local stores do not send upload
+example by running the tests once), with `ALLOWED_ORIGIN=http://localhost:3000`.
+Local stores do not send upload
 notifications, so the tests and the local server pass them on themselves.
 
 ## Updating the function after editing `handler.py`

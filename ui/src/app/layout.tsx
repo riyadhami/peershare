@@ -6,7 +6,7 @@ const inter = Inter({ subsets: ['latin'] })
 
 export const metadata: Metadata = {
   title: 'peershare - File Sharing',
-  description: 'Share images, archives, documents and any other files with a simple code',
+  description: 'Share images, archives, documents and any other files with an end-to-end encrypted link',
 }
 
 export default function RootLayout({

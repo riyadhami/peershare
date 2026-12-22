@@ -5,9 +5,10 @@ Point it at any S3-compatible store, for example MinIO:
 
     BUCKET_NAME=peershare-local AWS_ENDPOINT_URL_S3=http://localhost:9000 \
     AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
-    python local_server.py
+    ALLOWED_ORIGIN=http://localhost:3000 python local_server.py
 
-Then build or run the UI with BACKEND_URL=http://localhost:8080.
+Then run the UI with NEXT_PUBLIC_API_URL=http://localhost:8080. The store needs
+CORS allowing PUT and GET from http://localhost:3000.
 """
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +28,7 @@ class LambdaProxy(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8") if length else None
         event = {
             "rawPath": urlsplit(self.path).path,
-            "requestContext": {"http": {"method": self.command}},
+            "requestContext": {"http": {"method": self.command, "sourceIp": self.client_address[0]}},
             "headers": {k.lower(): v for k, v in self.headers.items()},
             "body": body,
             "isBase64Encoded": False,

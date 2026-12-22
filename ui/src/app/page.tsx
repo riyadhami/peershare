@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import FileUpload from '@/components/FileUpload';
 import FileDownload from '@/components/FileDownload';
 
@@ -13,12 +13,26 @@ type TabId = (typeof TABS)[number]['id'];
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<TabId>('upload');
+  const [openedLink, setOpenedLink] = useState('');
+
+  // A share link carries its key after "#"; open it on the Receive tab.
+  useEffect(() => {
+    const open = () => {
+      if (window.location.hash.length > 1) {
+        setOpenedLink(window.location.href);
+        setActiveTab('download');
+      }
+    };
+    open();
+    window.addEventListener('hashchange', open);
+    return () => window.removeEventListener('hashchange', open);
+  }, []);
 
   return (
     <div className="container mx-auto px-4 py-8 max-w-4xl">
       <header className="text-center mb-12">
         <h1 className="text-4xl font-bold text-blue-600 mb-2">peershare</h1>
-        <p className="text-xl text-gray-600">Share files with a simple code</p>
+        <p className="text-xl text-gray-600">Share files with an encrypted link</p>
       </header>
 
       <div className="bg-white rounded-lg shadow-lg p-6">
@@ -39,12 +53,12 @@ export default function Home() {
           ))}
         </div>
 
-        {/* Both stay mounted, so switching tabs does not interrupt an upload or lose the invite code. */}
+        {/* Both stay mounted, so switching tabs does not interrupt an upload or lose the share link. */}
         <div className={activeTab === 'upload' ? '' : 'hidden'}>
           <FileUpload />
         </div>
         <div className={activeTab === 'download' ? '' : 'hidden'}>
-          <FileDownload />
+          <FileDownload initialLink={openedLink} />
         </div>
       </div>
 
